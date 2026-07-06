@@ -9,14 +9,16 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QCheckBox, QLabel,
     QLineEdit, QPushButton, QGroupBox, QWidget, QTabWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QSpinBox, QDoubleSpinBox, QFormLayout, QMessageBox, QCompleter
+    QSpinBox, QDoubleSpinBox, QFormLayout, QMessageBox, QCompleter,
+    QComboBox
 )
 from PySide6.QtCore import Signal, Qt, QThread, QStringListModel, QTimer
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QKeyEvent, QColor
 import urllib.request
 import urllib.parse
 import json
 import re
+import base64
 
 
 # ============================================================
@@ -318,6 +320,9 @@ class StockEditDialog(QDialog):
         self._current_suggest_thread.start()
 
     def _on_suggestions_ready(self, suggs: list) -> None:
+        if self.sender() != self._current_suggest_thread:
+            return  # 過去のスレッドからのコールバックは破棄（レースコンディション対策）
+            
         self._completer_model.setStringList(suggs)
         if self._txt_name.hasFocus():
             self._completer_name.complete()
@@ -339,22 +344,9 @@ class StockEditDialog(QDialog):
             return
             
         if not name:
-            # 同期的に取得を試みる
-            url = f"https://finance.yahoo.co.jp/quote/{code}.T"
-            try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req, timeout=3) as response:
-                    html = response.read().decode('utf-8', errors='ignore')
-                    m = re.search(r'<title>(.*?)(?:【\d+】|：)', html)
-                    if m:
-                        name = m.group(1).replace("(株)", "").strip()
-                        self._txt_name.setText(name)
-            except Exception:
-                pass
-                
-        name = self._txt_name.text().strip()
-        if not name:
-            self._txt_name.setText(code)
+            # 同期通信はUIをフリーズさせるため排除。コードを名前として代用する。
+            name = code
+            self._txt_name.setText(name)
             
         self.accept()
 
@@ -445,6 +437,59 @@ class KeyCaptureEdit(QLineEdit):
 
 
 # ============================================================
+# DraggableTableWidget — ドラッグ＆ドロップで行の並び替えができるテーブル
+# ============================================================
+class DraggableTableWidget(QTableWidget):
+    """行のドラッグ＆ドロップによる並び替えをサポートするテーブルウィジェット"""
+    rowsMoved = Signal(int, int)  # source_row, drop_row
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+
+    def dropEvent(self, event):
+        if event.source() != self:
+            super().dropEvent(event)
+            return
+
+        sel_rows = self.selectionModel().selectedRows()
+        if not sel_rows:
+            return
+        source_row = sel_rows[0].row()
+
+        pos = event.position().toPoint()
+        drop_row = self.indexAt(pos).row()
+        drop_pos = self.dropIndicatorPosition()
+
+        if drop_row == -1:
+            drop_row = self.rowCount()
+        elif drop_pos == QAbstractItemView.DropIndicatorPosition.BelowItem:
+            drop_row += 1
+        elif drop_pos == QAbstractItemView.DropIndicatorPosition.OnItem:
+            # アイテム上にドロップされた場合、移動方向に応じて挿入先を調整
+            if source_row < drop_row:
+                drop_row += 1
+
+        # 移動前後で位置が変わらない場合は無視
+        if drop_row == source_row or drop_row == source_row + 1:
+            event.ignore()
+            return
+
+        # Qt標準のアイテム移動処理（勝手な削除等）を完全にキャンセルする
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.ignore()
+        
+        # 代わりにシグナルを発火し、親ウィジェット側でデータ配列を直接操作して再描画させる
+        self.rowsMoved.emit(source_row, drop_row)
+
+# ============================================================
 # SettingsDialog — システム設定ダイアログ
 # ============================================================
 class SettingsDialog(QDialog):
@@ -476,6 +521,7 @@ class SettingsDialog(QDialog):
             height: 16px;
         }
         QGroupBox {
+            background-color: #2b2b2b;
             color: #cccccc;
             border: 1px solid #555555;
             border-radius: 4px;
@@ -487,6 +533,7 @@ class SettingsDialog(QDialog):
             subcontrol-origin: margin;
             left: 10px;
             padding: 0 4px;
+            background-color: #2b2b2b;
         }
         QPushButton {
             background-color: #3c3c3c;
@@ -508,11 +555,16 @@ class SettingsDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("システム設定")  # 偽装名
-        self.setFixedSize(520, 420)
+        self.setFixedSize(650, 420)
         self.setStyleSheet(self._DARK_STYLE)
 
         self._stocks_data: list[dict] = []
         self._init_ui()
+
+    def moveEvent(self, event) -> None:
+        """ウィンドウ移動時に強制的に再描画させ、QGroupBoxの中身が消えるバグを防ぐ"""
+        super().moveEvent(event)
+        self.update()
 
     # ----------------------------------------------------------
     # UI構築
@@ -549,6 +601,37 @@ class SettingsDialog(QDialog):
         self._chk_always_on_top.setChecked(True)  # デフォルトON
         gen_layout.addWidget(self._chk_always_on_top)
 
+        # 1.5 データ取得元
+        source_layout = QHBoxLayout()
+        source_label = QLabel("データ取得元:")
+        self._cmb_data_source = QComboBox()
+        self._cmb_data_source.addItems([
+            "yfinance (約20分遅延・MarketSpeed不要)", 
+            "rss (MarketSpeed II 起動必須)", 
+            "mock (テスト用ダミー)"
+        ])
+        self._cmb_data_source.setStyleSheet(
+            "QComboBox { background-color: #1e1e1e; color: #cccccc; border: 1px solid #555555; padding: 4px; }"
+            "QComboBox QAbstractItemView { background-color: #1e1e1e; color: #cccccc; selection-background-color: #335577; }"
+        )
+        source_layout.addWidget(source_label)
+        source_layout.addWidget(self._cmb_data_source, 1)
+        gen_layout.addLayout(source_layout)
+
+        # 1.8 MS2パスワード
+        pw_layout = QHBoxLayout()
+        pw_label = QLabel("MS2 パスワード (自動ログイン用):")
+        self._txt_ms2_password = QLineEdit()
+        self._txt_ms2_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self._txt_ms2_password.setPlaceholderText("未入力の場合は自動ログインしません")
+        self._txt_ms2_password.setStyleSheet(
+            "QLineEdit { background-color: #1e1e1e; color: #cccccc; border: 1px solid #555555; padding: 4px; }"
+            "QLineEdit:focus { border: 1px solid #007acc; }"
+        )
+        pw_layout.addWidget(pw_label)
+        pw_layout.addWidget(self._txt_ms2_password, 1)
+        gen_layout.addLayout(pw_layout)
+
         # 2. 隠蔽ショートカット
         hotkey_layout = QHBoxLayout()
         hotkey_label = QLabel("隠蔽ショートカット:")
@@ -557,10 +640,48 @@ class SettingsDialog(QDialog):
         hotkey_layout.addWidget(hotkey_label)
         hotkey_layout.addWidget(self._key_edit, 1)
         gen_layout.addLayout(hotkey_layout)
+        
+        # 2.3 メイン画面表示項目設定
+        display_group = QGroupBox("表示設定")
+        display_container = QWidget(display_group)
+        display_layout = QHBoxLayout(display_container)
+        display_layout.setSpacing(12)
+        display_layout.setContentsMargins(10, 12, 10, 8)
+        self._chk_show_quantity = QCheckBox("保有数", display_container)
+        self._chk_show_quantity.setChecked(True)
+        self._chk_show_acquisition = QCheckBox("取得単価", display_container)
+        self._chk_show_acquisition.setChecked(True)
+        self._chk_show_target = QCheckBox("目標値", display_container)
+        self._chk_show_target.setChecked(True)
+        self._chk_show_losscut = QCheckBox("ロスカット", display_container)
+        self._chk_show_losscut.setChecked(True)
+        display_layout.addWidget(self._chk_show_quantity)
+        display_layout.addWidget(self._chk_show_acquisition)
+        display_layout.addWidget(self._chk_show_target)
+        display_layout.addWidget(self._chk_show_losscut)
+        
+        main_disp_layout = QVBoxLayout(display_group)
+        main_disp_layout.setContentsMargins(0, 16, 0, 0)
+        main_disp_layout.addWidget(display_container)
+        gen_layout.addWidget(display_group)
+        
+        # 2.6 チャート表示期間設定
+        chart_layout = QHBoxLayout()
+        chart_label = QLabel("チャート表示期間:")
+        self._cmb_chart_interval = QComboBox()
+        self._cmb_chart_interval.addItems(["1分足", "60分足", "日足", "週足"])
+        self._cmb_chart_interval.setStyleSheet(
+            "QComboBox { background-color: #1e1e1e; color: #cccccc; border: 1px solid #555555; padding: 4px; }"
+            "QComboBox QAbstractItemView { background-color: #1e1e1e; color: #cccccc; selection-background-color: #335577; }"
+        )
+        chart_layout.addWidget(chart_label)
+        chart_layout.addWidget(self._cmb_chart_interval, 1)
+        gen_layout.addLayout(chart_layout)
 
         # 3. ヘルプ QGroupBox
         help_group = QGroupBox("ヘルプ")
-        help_layout = QVBoxLayout()
+        help_container = QWidget(help_group)
+        help_layout = QVBoxLayout(help_container)
         help_layout.setSpacing(4)
         help_layout.setContentsMargins(10, 8, 10, 8)
 
@@ -571,12 +692,14 @@ class SettingsDialog(QDialog):
             "トレイアイコン左クリック: 表示切替",
         ]
         for text in help_texts:
-            lbl = QLabel(f"・{text}")
+            lbl = QLabel(f"・{text}", help_container)
             lbl.setStyleSheet("color: #aaaaaa; font-size: 12px;")
             lbl.setWordWrap(True)
             help_layout.addWidget(lbl)
 
-        help_group.setLayout(help_layout)
+        main_help_layout = QVBoxLayout(help_group)
+        main_help_layout.setContentsMargins(0, 16, 0, 0)
+        main_help_layout.addWidget(help_container)
         gen_layout.addWidget(help_group)
         
         gen_layout.addStretch()
@@ -595,29 +718,35 @@ class SettingsDialog(QDialog):
         table_btn_layout.setSpacing(10)
 
         # QTableWidget による一覧表示
-        self._table = QTableWidget()
-        self._table.setColumnCount(6)
+        self._table = DraggableTableWidget()
+        self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels([
-            "コード", "銘柄名", "保有数", "取得単価", "目標値", "ロスカット"
+            "", "コード", "銘柄名", "保有数", "取得単価", "目標値", "ロスカット"
         ])
         self._table.setStyleSheet(
             "QTableWidget { "
             "  background-color: #1e1e1e; color: #cccccc; "
             "  gridline-color: #3c3c3c; border: 1px solid #555555; "
             "}"
+            "QHeaderView { background-color: #1e1e1e; border: none; }"
             "QHeaderView::section { "
             "  background-color: #2b2b2b; color: #cccccc; "
             "  border: 1px solid #3c3c3c; padding: 4px; "
+            "}"
+            "QTableCornerButton::section { "
+            "  background-color: #2b2b2b; border: 1px solid #3c3c3c; "
             "}"
             "QTableWidget::item:selected { background-color: #335577; color: #ffffff; }"
         )
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        self._table.rowsMoved.connect(self._on_table_rows_moved)
         
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)  # 銘柄名を引き伸ばす
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)  # 銘柄名を引き伸ばす
 
         table_btn_layout.addWidget(self._table, 1)
 
@@ -671,12 +800,34 @@ class SettingsDialog(QDialog):
     # ----------------------------------------------------------
     # 保有銘柄のテーブル表示・操作
     # ----------------------------------------------------------
+    def _on_table_rows_moved(self, source_row: int, drop_row: int) -> None:
+        """ドラッグ＆ドロップで行が移動されたときの処理。_stocks_data を更新して再描画する。"""
+        # データ配列上で要素を移動させる
+        stock = self._stocks_data.pop(source_row)
+        
+        # popによってインデックスがずれる場合の調整
+        if source_row < drop_row:
+            drop_row -= 1
+            
+        self._stocks_data.insert(drop_row, stock)
+        
+        # テーブルを完全に再構築して描画のバグを防ぐ
+        self._update_table_view()
+        
+        # 移動した行を選択状態にする
+        self._table.selectRow(drop_row)
+
     def _update_table_view(self) -> None:
         """内部の _stocks_data を用いて QTableWidget の表示を更新する。"""
         self._table.setRowCount(0)
         self._table.setRowCount(len(self._stocks_data))
         
         for row, s in enumerate(self._stocks_data):
+            item_drag = QTableWidgetItem("≡")
+            item_drag.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item_drag.setForeground(QColor("#888888"))
+            item_drag.setFlags(item_drag.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
             item_code = QTableWidgetItem(s["code"])
             item_name = QTableWidgetItem(s.get("name", s["code"]))
             item_qty = QTableWidgetItem(f"{s.get('quantity', 100):,}")
@@ -696,12 +847,13 @@ class SettingsDialog(QDialog):
             item_target.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             item_losscut.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             
-            self._table.setItem(row, 0, item_code)
-            self._table.setItem(row, 1, item_name)
-            self._table.setItem(row, 2, item_qty)
-            self._table.setItem(row, 3, item_acq)
-            self._table.setItem(row, 4, item_target)
-            self._table.setItem(row, 5, item_losscut)
+            self._table.setItem(row, 0, item_drag)
+            self._table.setItem(row, 1, item_code)
+            self._table.setItem(row, 2, item_name)
+            self._table.setItem(row, 3, item_qty)
+            self._table.setItem(row, 4, item_acq)
+            self._table.setItem(row, 5, item_target)
+            self._table.setItem(row, 6, item_losscut)
 
     def _on_add_stock(self) -> None:
         """新規銘柄の追加ダイアログを開く。"""
@@ -760,15 +912,66 @@ class SettingsDialog(QDialog):
         self._chk_always_on_top.setChecked(config.get("always_on_top", True))
         self._key_edit.setText(config.get("boss_key", "ctrl+shift+h"))
         
+        ds = config.get("data_source", "yfinance")
+        if ds == "rss":
+            self._cmb_data_source.setCurrentIndex(1)
+        elif ds == "mock":
+            self._cmb_data_source.setCurrentIndex(2)
+        else:
+            self._cmb_data_source.setCurrentIndex(0)
+            
+        # パスワードの読み込み（簡易Base64復号）
+        enc_pw = config.get("ms2_password", "")
+        if enc_pw:
+            try:
+                self._txt_ms2_password.setText(base64.b64decode(enc_pw.encode('utf-8')).decode('utf-8'))
+            except Exception:
+                self._txt_ms2_password.setText("")
+
+        # メイン画面表示設定
+        self._chk_show_quantity.setChecked(config.get("show_quantity", True))
+        self._chk_show_acquisition.setChecked(config.get("show_acquisition", True))
+        self._chk_show_target.setChecked(config.get("show_target", True))
+        self._chk_show_losscut.setChecked(config.get("show_losscut", True))
+
+        # チャート期間設定の読み込み
+        chart_interval = config.get("chart_interval", "1m")
+        interval_map = {"1m": 0, "60m": 1, "1d": 2, "1wk": 3}
+        self._cmb_chart_interval.setCurrentIndex(interval_map.get(chart_interval, 0))
+
         # 銘柄情報の読み込み
         self._stocks_data = [dict(s) for s in config.get("stocks", [])]
         self._update_table_view()
 
     def save_config(self) -> dict:
         """現在のUI状態を設定辞書として返す。"""
+        ds_idx = self._cmb_data_source.currentIndex()
+        if ds_idx == 1:
+            data_source = "rss"
+        elif ds_idx == 2:
+            data_source = "mock"
+        else:
+            data_source = "yfinance"
+
+        # パスワードの保存（簡易Base64暗号化）
+        pw = self._txt_ms2_password.text()
+        enc_pw = base64.b64encode(pw.encode('utf-8')).decode('utf-8') if pw else ""
+
+        # チャート期間の保存
+        interval_idx = self._cmb_chart_interval.currentIndex()
+        interval_map = {0: "1m", 1: "60m", 2: "1d", 3: "1wk"}
+        chart_interval = interval_map.get(interval_idx, "1m")
+
         return {
             "always_on_top": self._chk_always_on_top.isChecked(),
             "boss_key": self._key_edit.text(),
+            "data_source": data_source,
+            "ms2_password": enc_pw,
+            "show_quantity": self._chk_show_quantity.isChecked(),
+            "show_acquisition": self._chk_show_acquisition.isChecked(),
+            "show_target": self._chk_show_target.isChecked(),
+            "show_losscut": self._chk_show_losscut.isChecked(),
+            "chart_interval": chart_interval,
             "stocks": self._stocks_data,
         }
 

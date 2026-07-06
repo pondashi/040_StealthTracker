@@ -13,8 +13,11 @@ import random
 import struct
 import sys
 from abc import abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import yfinance as yf
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -36,6 +39,9 @@ class StockData:
     quantity: int                      # 保有数量
     pnl: float                         # 損益額 (current - acquisition) * quantity
     pnl_percent: float                 # 損益率 %
+    previous_close: float | None = None # 前日終値
+    day_change: float = 0.0             # 前日比 (額)
+    day_change_percent: float = 0.0     # 前日比 (%)
     price_history: list[float] = field(default_factory=list)  # 直近の価格履歴（スパークライン用、最大60点）
     target_price: float | None = None  # 目標値
     losscut_price: float | None = None # ロスカット値
@@ -76,6 +82,49 @@ class DataFetcherBase(QObject):
     def update_stocks_config(self, stocks_config: list[dict]) -> None:
         """銘柄構成を動的に更新する"""
         ...
+
+    def _create_stock_data(
+        self,
+        code: str,
+        name: str,
+        current_price: float,
+        acquisition_price: float,
+        quantity: int,
+        previous_close: float | None,
+        price_history: list[float],
+        target_price: float | None,
+        losscut_price: float | None,
+    ) -> StockData:
+        """共通の計算処理を用いてStockDataを生成する"""
+        pnl = (current_price - acquisition_price) * quantity
+        pnl_percent = ((current_price - acquisition_price) / acquisition_price) * 100.0 if acquisition_price != 0 else 0.0
+        
+        prev_close_val = previous_close if previous_close is not None else acquisition_price
+        day_change = current_price - prev_close_val
+        day_change_percent = (day_change / prev_close_val) * 100.0 if prev_close_val != 0 else 0.0
+
+        alert_type: str | None = None
+        if target_price is not None and current_price >= target_price:
+            alert_type = "target"
+        elif losscut_price is not None and current_price <= losscut_price:
+            alert_type = "losscut"
+
+        return StockData(
+            code=code,
+            name=name,
+            current_price=round(current_price, 1),
+            acquisition_price=acquisition_price,
+            quantity=quantity,
+            pnl=round(pnl, 1),
+            pnl_percent=round(pnl_percent, 2),
+            previous_close=prev_close_val,
+            day_change=round(day_change, 1),
+            day_change_percent=round(day_change_percent, 2),
+            price_history=list(price_history),
+            target_price=target_price,
+            losscut_price=losscut_price,
+            alert_type=alert_type,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +197,7 @@ class MockDataFetcher(DataFetcherBase):
                 "acquisition_price": stock_cfg["acquisition_price"],
                 "quantity": stock_cfg.get("quantity", 100),
                 "current_price": stock_cfg["acquisition_price"],  # 取得価格を初期値とする
+                "previous_close": round(stock_cfg["acquisition_price"] * random.uniform(0.95, 1.05), 1), # モックの前日終値
                 "price_history": [],
                 "target_price": stock_cfg.get("target_price"),
                 "losscut_price": stock_cfg.get("losscut_price"),
@@ -190,6 +240,7 @@ class MockDataFetcher(DataFetcherBase):
                     "acquisition_price": stock_cfg["acquisition_price"],
                     "quantity": stock_cfg.get("quantity", 100),
                     "current_price": old_state["current_price"],
+                    "previous_close": old_state.get("previous_close", round(stock_cfg["acquisition_price"] * random.uniform(0.95, 1.05), 1)),
                     "price_history": old_state["price_history"],
                     "target_price": stock_cfg.get("target_price"),
                     "losscut_price": stock_cfg.get("losscut_price"),
@@ -203,6 +254,7 @@ class MockDataFetcher(DataFetcherBase):
                     "acquisition_price": stock_cfg["acquisition_price"],
                     "quantity": stock_cfg.get("quantity", 100),
                     "current_price": stock_cfg["acquisition_price"],  # 初期値は取得価格
+                    "previous_close": round(stock_cfg["acquisition_price"] * random.uniform(0.95, 1.05), 1),
                     "price_history": [],
                     "target_price": stock_cfg.get("target_price"),
                     "losscut_price": stock_cfg.get("losscut_price"),
@@ -335,33 +387,16 @@ class MockDataFetcher(DataFetcherBase):
         stock_data_list: list[StockData] = []
 
         for state in self._stocks_state.values():
-            current = state["current_price"]
-            acquisition = state["acquisition_price"]
-            quantity = state["quantity"]
-            pnl = (current - acquisition) * quantity
-            pnl_percent = ((current - acquisition) / acquisition) * 100.0 if acquisition != 0 else 0.0
-
-            # アラートタイプの判定
-            alert_type: str | None = None
-            target = state.get("target_price")
-            losscut = state.get("losscut_price")
-            if target is not None and current >= target:
-                alert_type = "target"
-            elif losscut is not None and current <= losscut:
-                alert_type = "losscut"
-
-            stock_data = StockData(
+            stock_data = self._create_stock_data(
                 code=state["code"],
                 name=state["name"],
-                current_price=current,
-                acquisition_price=acquisition,
-                quantity=quantity,
-                pnl=round(pnl, 1),
-                pnl_percent=round(pnl_percent, 2),
-                price_history=list(state["price_history"]),  # コピーを渡す
-                target_price=target,
-                losscut_price=losscut,
-                alert_type=alert_type,
+                current_price=state["current_price"],
+                acquisition_price=state["acquisition_price"],
+                quantity=state["quantity"],
+                previous_close=state.get("previous_close"),
+                price_history=state["price_history"],
+                target_price=state.get("target_price"),
+                losscut_price=state.get("losscut_price"),
             )
             stock_data_list.append(stock_data)
 
@@ -385,12 +420,13 @@ class RSSDataFetcher(DataFetcherBase):
     # DDE定数
     _CF_TEXT: int = 1
     _CP_WINANSI: int = 1004
+    _CP_WINUNICODE: int = 1200
     _XCLASS_FLAGS: int = 0x4000
     _XTYP_REQUEST: int = 0x00B0 | _XCLASS_FLAGS
     _DMLERR_NO_ERROR: int = 0
     _APPCMD_CLIENTONLY: int = 0x00000010
     _MF_HSZ_INFO: int = 0x01000000
-    _TIMEOUT: int = 5000  # 5秒タイムアウト
+    _TIMEOUT: int = 1000  # 1秒タイムアウト (UIフリーズ防止)
 
     # スパークライン用の最大履歴保持数
     MAX_HISTORY_POINTS: int = 60
@@ -417,6 +453,9 @@ class RSSDataFetcher(DataFetcherBase):
         self._last_prices: dict[str, float | None] = {
             s["code"]: None for s in stocks_config
         }
+        self._previous_closes: dict[str, float | None] = {
+            s["code"]: None for s in stocks_config
+        }
 
         # DDE関連の状態
         self._dde_available: bool = False
@@ -425,6 +464,7 @@ class RSSDataFetcher(DataFetcherBase):
         self._topic_hszs: dict[str, int] = {}
         self._conversations: dict[str, int] = {}
         self._item_hsz: int = 0
+        self._prev_close_hsz: int = 0
         self._user32: ctypes.WinDLL | None = None
         self._dde_callback_func: ctypes.CFUNCTYPE | None = None  # prevent GC
 
@@ -456,7 +496,7 @@ class RSSDataFetcher(DataFetcherBase):
             #   UINT uType, UINT uFmt, HCONV hconv,
             #   HSZ hsz1, HSZ hsz2, HDDEDATA hdata,
             #   ULONG_PTR dwData1, ULONG_PTR dwData2)
-            DDECALLBACK = ctypes.CFUNCTYPE(
+            DDECALLBACK = ctypes.WINFUNCTYPE(
                 ctypes.c_void_p,    # 戻り値: HDDEDATA
                 ctypes.c_uint,      # uType
                 ctypes.c_uint,      # uFmt
@@ -492,7 +532,7 @@ class RSSDataFetcher(DataFetcherBase):
 
             # サービス名 'RSS' の文字列ハンドル作成
             self._service_hsz = self._user32.DdeCreateStringHandleW(
-                self._inst_id.value, "RSS", self._CP_WINANSI
+                self._inst_id.value, "RSS", self._CP_WINUNICODE
             )
             if not self._service_hsz:
                 logger.error("RSSDataFetcher: サービス名 'RSS' の文字列ハンドル作成に失敗")
@@ -501,12 +541,19 @@ class RSSDataFetcher(DataFetcherBase):
 
             # アイテム '現在値' の文字列ハンドル作成
             self._item_hsz = self._user32.DdeCreateStringHandleW(
-                self._inst_id.value, "現在値", self._CP_WINANSI
+                self._inst_id.value, "現在値", self._CP_WINUNICODE
             )
             if not self._item_hsz:
                 logger.error("RSSDataFetcher: アイテム '現在値' の文字列ハンドル作成に失敗")
                 self._cleanup_dde()
                 return
+
+            # アイテム '前日終値' の文字列ハンドル作成
+            self._prev_close_hsz = self._user32.DdeCreateStringHandleW(
+                self._inst_id.value, "前日終値", self._CP_WINUNICODE
+            )
+            if not self._prev_close_hsz:
+                logger.warning("RSSDataFetcher: アイテム '前日終値' の文字列ハンドル作成に失敗")
 
             # 各銘柄のトピックに接続
             connection_count = 0
@@ -515,7 +562,7 @@ class RSSDataFetcher(DataFetcherBase):
                 topic_name = f"{code}.T"
 
                 topic_hsz = self._user32.DdeCreateStringHandleW(
-                    self._inst_id.value, topic_name, self._CP_WINANSI
+                    self._inst_id.value, topic_name, self._CP_WINUNICODE
                 )
                 if not topic_hsz:
                     logger.warning(
@@ -585,6 +632,9 @@ class RSSDataFetcher(DataFetcherBase):
             if self._item_hsz:
                 self._user32.DdeFreeStringHandle(inst_id, self._item_hsz)
                 self._item_hsz = 0
+            if self._prev_close_hsz:
+                self._user32.DdeFreeStringHandle(inst_id, self._prev_close_hsz)
+                self._prev_close_hsz = 0
             if self._service_hsz:
                 self._user32.DdeFreeStringHandle(inst_id, self._service_hsz)
                 self._service_hsz = 0
@@ -637,18 +687,22 @@ class RSSDataFetcher(DataFetcherBase):
         # 履歴と前回値の再構成（既存のものは引き継ぎ）
         new_price_histories: dict[str, list[float]] = {}
         new_last_prices: dict[str, float | None] = {}
+        new_previous_closes: dict[str, float | None] = {}
 
         for s in stocks_config:
             code = s["code"]
             if code in self._price_histories:
                 new_price_histories[code] = self._price_histories[code]
                 new_last_prices[code] = self._last_prices[code]
+                new_previous_closes[code] = self._previous_closes.get(code)
             else:
                 new_price_histories[code] = []
                 new_last_prices[code] = None
+                new_previous_closes[code] = None
 
         self._price_histories = new_price_histories
         self._last_prices = new_last_prices
+        self._previous_closes = new_previous_closes
 
         # Windows環境かつDDEの再初期化
         if sys.platform == "win32":
@@ -664,8 +718,8 @@ class RSSDataFetcher(DataFetcherBase):
     # private
     # -----------------------------------------------------------------------
 
-    def _request_price(self, code: str) -> float | None:
-        """DDE経由で指定銘柄の現在値を取得する
+    def _request_item(self, code: str, item_hsz: int) -> float | None:
+        """DDE経由で指定銘柄のアイテム値を取得する
 
         Args:
             code: 銘柄コード
@@ -687,7 +741,7 @@ class RSSDataFetcher(DataFetcherBase):
                 None,               # pData (リクエスト時はNone)
                 0,                  # cbData
                 hconv,              # hConv
-                self._item_hsz,     # hszItem ('現在値')
+                item_hsz,           # hszItem
                 self._CF_TEXT,      # wFmt (テキスト形式)
                 self._XTYP_REQUEST, # wType
                 self._TIMEOUT,      # dwTimeout (5秒)
@@ -739,7 +793,12 @@ class RSSDataFetcher(DataFetcherBase):
 
         for stock_cfg in self._stocks_config:
             code = stock_cfg["code"]
-            price = self._request_price(code)
+            price = self._request_item(code, self._item_hsz)
+            
+            if self._previous_closes[code] is None and self._prev_close_hsz:
+                prev_close = self._request_item(code, self._prev_close_hsz)
+                if prev_close is not None:
+                    self._previous_closes[code] = prev_close
 
             if price is None:
                 # 前回の価格が取得済みであればそれを使う
@@ -757,40 +816,240 @@ class RSSDataFetcher(DataFetcherBase):
             if len(history) > self.MAX_HISTORY_POINTS:
                 del history[: len(history) - self.MAX_HISTORY_POINTS]
 
-            # 損益計算
-            acquisition = stock_cfg["acquisition_price"]
-            quantity = stock_cfg.get("quantity", 100)
-            pnl = (price - acquisition) * quantity
-            pnl_percent = ((price - acquisition) / acquisition) * 100.0 if acquisition != 0 else 0.0
-
-            # アラートタイプの判定
-            alert_type: str | None = None
-            target = stock_cfg.get("target_price")
-            losscut = stock_cfg.get("losscut_price")
-            if target is not None and price >= target:
-                alert_type = "target"
-            elif losscut is not None and price <= losscut:
-                alert_type = "losscut"
-
-            stock_data = StockData(
+            stock_data = self._create_stock_data(
                 code=code,
                 name=stock_cfg.get("name", code),
                 current_price=price,
-                acquisition_price=acquisition,
-                quantity=quantity,
-                pnl=round(pnl, 1),
-                pnl_percent=round(pnl_percent, 2),
-                price_history=list(history),
-                target_price=target,
-                losscut_price=losscut,
-                alert_type=alert_type,
+                acquisition_price=stock_cfg["acquisition_price"],
+                quantity=stock_cfg.get("quantity", 100),
+                previous_close=self._previous_closes[code],
+                price_history=history,
+                target_price=stock_cfg.get("target_price"),
+                losscut_price=stock_cfg.get("losscut_price"),
             )
             stock_data_list.append(stock_data)
 
-            # アラート発行
-            if alert_type is not None:
-                self.alert_triggered.emit(code, alert_type)
+            if stock_data.alert_type is not None:
+                self.alert_triggered.emit(code, stock_data.alert_type)
 
-        # 有効なデータがある場合のみシグナルを発行
+        if has_valid_data:
+            self.data_updated.emit(stock_data_list)
+
+
+# ---------------------------------------------------------------------------
+# yfinance データフェッチャー
+# ---------------------------------------------------------------------------
+
+class YFinanceDataFetcher(DataFetcherBase):
+    """yfinance を使用した株価データフェッチャー
+
+    MarketSpeed II が不要。
+    ※日本株の場合はデータが約20分遅延する。
+    """
+    MAX_HISTORY_POINTS: int = 60
+
+    def __init__(
+        self,
+        config_path: str | Path | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+
+        config = _load_config(config_path)
+        stocks_config: list[dict] = config.get("stocks", [])
+        update_interval = config.get("update_interval_sec", 60)
+        self._chart_interval = config.get("chart_interval", "1m") # 1m, 60m, 1d, 1wk
+
+        self._stocks_config: list[dict] = stocks_config
+        self._price_histories: dict[str, list[float]] = {
+            s["code"]: [] for s in stocks_config
+        }
+        self._last_prices: dict[str, float | None] = {
+            s["code"]: None for s in stocks_config
+        }
+        self._previous_closes: dict[str, float | None] = {
+            s["code"]: None for s in stocks_config
+        }
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(update_interval * 1000)
+        self._timer.timeout.connect(self._update_trigger)
+
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._is_fetching = False
+
+    def start(self) -> None:
+        """データ取得を開始する"""
+        if not self._stocks_config:
+            logger.warning("YFinanceDataFetcher: 監視する銘柄がありません")
+            return
+        logger.info("YFinanceDataFetcher: データ更新を開始します (約1分間隔、yfinance利用)")
+        self._update_trigger()
+        self._timer.start()
+
+    def stop(self) -> None:
+        """データ取得を停止する"""
+        self._timer.stop()
+        self._executor.shutdown(wait=False)
+        logger.info("YFinanceDataFetcher: データ更新を停止しました")
+
+    def update_stocks_config(self, stocks_config: list[dict]) -> None:
+        """銘柄構成を動的に更新する"""
+        was_running = self._timer.isActive()
+        if was_running:
+            self._timer.stop()
+
+        self._stocks_config = stocks_config
+
+        new_price_histories: dict[str, list[float]] = {}
+        new_last_prices: dict[str, float | None] = {}
+        new_previous_closes: dict[str, float | None] = {}
+
+        for s in stocks_config:
+            code = s["code"]
+            if code in self._price_histories:
+                new_price_histories[code] = self._price_histories[code]
+                new_last_prices[code] = self._last_prices[code]
+                new_previous_closes[code] = self._previous_closes.get(code)
+            else:
+                new_price_histories[code] = []
+                new_last_prices[code] = None
+                new_previous_closes[code] = None
+
+        self._price_histories = new_price_histories
+        self._last_prices = new_last_prices
+        self._previous_closes = new_previous_closes
+
+        self._update_trigger()
+        if was_running:
+            self._timer.start()
+
+    def _update_trigger(self) -> None:
+        """タイマーコールバックから呼ばれる取得トリガー"""
+        if self._is_fetching:
+            return
+        self._is_fetching = True
+
+        # UIをブロックしないようにバックグラウンドでフェッチ
+        self._executor.submit(self._fetch_prices_in_background)
+
+    def _fetch_prices_in_background(self) -> None:
+        """バックグラウンドスレッドでyfinanceから価格を取得する"""
+        try:
+            tickers = []
+            for s in self._stocks_config:
+                code = s["code"]
+                # 数字のみなら日本株とみなし .T を付与
+                if code.isdigit():
+                    tickers.append(f"{code}.T")
+                else:
+                    tickers.append(code)
+
+            if not tickers:
+                return
+
+            # チャート期間設定の変換
+            interval_map = {
+                "1m": ("1d", "1m"),
+                "60m": ("1mo", "60m"),
+                "1d": ("3mo", "1d"),
+                "1wk": ("1y", "1wk")
+            }
+            period, interval = interval_map.get(self._chart_interval, ("1d", "1m"))
+
+            prices = {}
+            histories = {}
+            prev_closes = {}
+
+            if len(tickers) == 1:
+                t_obj = yf.Ticker(tickers[0])
+                hist = t_obj.history(period=period, interval=interval)
+                if not hist.empty:
+                    prices[self._stocks_config[0]["code"]] = float(hist["Close"].iloc[-1])
+                    histories[self._stocks_config[0]["code"]] = hist["Close"].tolist()
+                
+                # 前日終値の取得
+                if self._previous_closes[self._stocks_config[0]["code"]] is None:
+                    hist_daily = t_obj.history(period="5d", interval="1d")
+                    if len(hist_daily) >= 2:
+                        prev_closes[self._stocks_config[0]["code"]] = float(hist_daily["Close"].iloc[-2])
+            else:
+                data = yf.download(" ".join(tickers), period=period, interval=interval, progress=False)
+                if not data.empty and "Close" in data:
+                    close_data = data["Close"]
+                    for idx, s in enumerate(self._stocks_config):
+                        code = s["code"]
+                        t_code = tickers[idx]
+                        if t_code in close_data:
+                            last_valid = close_data[t_code].dropna()
+                            if not last_valid.empty:
+                                prices[code] = float(last_valid.iloc[-1])
+                                histories[code] = last_valid.tolist()
+                
+                # 前日終値の取得（未取得の場合）
+                missing_prev_codes = [t for i, t in enumerate(tickers) if self._previous_closes[self._stocks_config[i]["code"]] is None]
+                if missing_prev_codes:
+                    data_daily = yf.download(" ".join(missing_prev_codes), period="5d", interval="1d", progress=False)
+                    if not data_daily.empty and "Close" in data_daily:
+                        close_daily = data_daily["Close"]
+                        for idx, s in enumerate(self._stocks_config):
+                            code = s["code"]
+                            t_code = tickers[idx]
+                            if t_code in missing_prev_codes and t_code in close_daily:
+                                valid_daily = close_daily[t_code].dropna()
+                                if len(valid_daily) >= 2:
+                                    prev_closes[code] = float(valid_daily.iloc[-2])
+
+            self._process_fetched_prices(prices, histories, prev_closes)
+
+        except Exception as e:
+            logger.error(f"YFinanceDataFetcher: データ取得中にエラーが発生: {e}")
+        finally:
+            self._is_fetching = False
+
+    def _process_fetched_prices(self, fetched_prices: dict[str, float], fetched_histories: dict[str, list[float]], prev_closes: dict[str, float]) -> None:
+        """取得した価格情報を処理し、シグナルを発行する"""
+        stock_data_list: list[StockData] = []
+        has_valid_data = False
+
+        for stock_cfg in self._stocks_config:
+            code = stock_cfg["code"]
+            price = fetched_prices.get(code)
+            
+            # 前日終値の更新
+            if code in prev_closes:
+                self._previous_closes[code] = prev_closes[code]
+
+            if price is None:
+                price = self._last_prices.get(code)
+                if price is None:
+                    continue
+
+            has_valid_data = True
+            self._last_prices[code] = price
+
+            # チャート用履歴
+            history = fetched_histories.get(code, self._price_histories[code])
+            # MAXを超えたらカット
+            if len(history) > self.MAX_HISTORY_POINTS:
+                history = history[-self.MAX_HISTORY_POINTS:]
+            self._price_histories[code] = history
+
+            stock_data = self._create_stock_data(
+                code=code,
+                name=stock_cfg.get("name", code),
+                current_price=price,
+                acquisition_price=stock_cfg["acquisition_price"],
+                quantity=stock_cfg.get("quantity", 100),
+                previous_close=self._previous_closes[code],
+                price_history=history,
+                target_price=stock_cfg.get("target_price"),
+                losscut_price=stock_cfg.get("losscut_price"),
+            )
+            stock_data_list.append(stock_data)
+            
+            if stock_data.alert_type is not None:
+                self.alert_triggered.emit(code, stock_data.alert_type)
+
         if has_valid_data:
             self.data_updated.emit(stock_data_list)

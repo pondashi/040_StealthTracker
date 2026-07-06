@@ -13,13 +13,38 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QAction, QPen
-from PySide6.QtCore import Qt, QSize, QPointF
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QAction, QPen, QPolygonF
+from PySide6.QtCore import Qt, QSize, QPointF, QSharedMemory, QTimer
 
 from modules.ui_main import StealthWidget
 from modules.ui_settings import SettingsDialog
 from modules.hotkey_manager import HotkeyManager
-from modules.data_fetcher import MockDataFetcher, RSSDataFetcher
+from modules.data_fetcher import MockDataFetcher, RSSDataFetcher, YFinanceDataFetcher
+from modules.market_speed_manager import MarketSpeedManager
+import threading
+from modules.data_fetcher import StockData
+
+
+def _create_initial_stocks(stocks_config: list[dict]) -> list[StockData]:
+    """設定から初期表示用の StockData リストを生成する"""
+    return [
+        StockData(
+            code=s["code"],
+            name=s.get("name", s["code"]),
+            current_price=s["acquisition_price"],
+            acquisition_price=s["acquisition_price"],
+            quantity=s.get("quantity", 100),
+            pnl=0.0,
+            pnl_percent=0.0,
+            previous_close=s["acquisition_price"],
+            day_change=0.0,
+            day_change_percent=0.0,
+            price_history=[],
+            target_price=s.get("target_price"),
+            losscut_price=s.get("losscut_price"),
+        )
+        for s in stocks_config
+    ]
 
 
 # ============================================================
@@ -42,6 +67,10 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "hide_delay_ms": 300,
     "window_x": 100,
     "window_y": 100,
+    "show_acquisition": True,
+    "show_target": True,
+    "show_losscut": True,
+    "chart_interval": "1m",
     "stocks": [
         {
             "code": "7203",
@@ -116,7 +145,6 @@ def create_gear_icon() -> QIcon:
         points.append(QPointF(cx + inner_r * math.cos(g1), cy + inner_r * math.sin(g1)))
         points.append(QPointF(cx + inner_r * math.cos(g2), cy + inner_r * math.sin(g2)))
 
-    from PySide6.QtGui import QPolygonF
     painter.drawPolygon(QPolygonF(points))
 
     # 中心の穴（背景色で抜く）
@@ -186,10 +214,15 @@ def main() -> None:
     args = parser.parse_args()
 
     # -------------------------------------------------------
-    # 2. QApplication 初期化
+    # 2. QApplication 初期化と多重起動チェック
     # -------------------------------------------------------
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # トレイ常駐のため
+
+    shared_memory = QSharedMemory("StealthTracker_SingleInstance_Mutex")
+    if not shared_memory.create(1):
+        # 既にメモリが確保されている＝起動済みのため、何もせず終了する
+        sys.exit(0)
 
     # -------------------------------------------------------
     # 3. config.json 読み込み
@@ -198,22 +231,37 @@ def main() -> None:
     config = config_manager.load()
 
     # -------------------------------------------------------
-    # 4. モック判定
+    # 4. モック判定 & DataFetcher 選択
     # -------------------------------------------------------
     use_mock: bool = args.mock or config.get("use_mock", False)
+    data_source: str = config.get("data_source", "yfinance")
 
-    # -------------------------------------------------------
-    # 5. DataFetcher 選択（DI構造）
-    # -------------------------------------------------------
     if use_mock:
-        data_fetcher = MockDataFetcher(config)
-    else:
-        data_fetcher = RSSDataFetcher(config)
+        data_source = "mock"
+        config["data_source"] = "mock"
+
+    def create_data_fetcher(source: str):
+        if source == "mock":
+            return MockDataFetcher(config)
+        elif source == "rss":
+            return RSSDataFetcher(config)
+        else:
+            return YFinanceDataFetcher(config)
+
+    def check_and_launch_ms2(source: str, conf: dict) -> None:
+        """MarketSpeed IIが必要な場合、起動とログインを非同期で試行する"""
+        if source == "rss":
+            manager = MarketSpeedManager(conf)
+            threading.Thread(target=manager.launch_and_login, daemon=True).start()
+
+    data_fetcher = create_data_fetcher(data_source)
+    check_and_launch_ms2(data_source, config)
 
     # -------------------------------------------------------
     # 6. StealthWidget 生成
     # -------------------------------------------------------
     stealth_widget = StealthWidget()
+    stealth_widget.apply_display_settings(config)
     # ウィンドウ位置を config から復元
     stealth_widget.move(
         config.get("window_x", 100),
@@ -251,6 +299,7 @@ def main() -> None:
 
     # --- 設定反映関数 ---
     def apply_config(new_config: dict) -> None:
+        nonlocal data_fetcher
         """設定変更を各コンポーネントに反映し config.json に保存する。"""
         # always_on_top 反映
         if "always_on_top" in new_config:
@@ -262,29 +311,51 @@ def main() -> None:
             config["boss_key"] = new_config["boss_key"]
             hotkey_manager.update_hotkey(config["boss_key"])
 
+        # パスワード反映
+        if "ms2_password" in new_config:
+            config["ms2_password"] = new_config["ms2_password"]
+
+        # データソース・チャート期間変更検知
+        old_data_source = config.get("data_source", "yfinance")
+        new_data_source = new_config.get("data_source", old_data_source)
+        
+        old_chart_interval = config.get("chart_interval", "1m")
+        new_chart_interval = new_config.get("chart_interval", old_chart_interval)
+        
+        fetcher_changed = False
+
+        if new_data_source != old_data_source or new_chart_interval != old_chart_interval:
+            config["data_source"] = new_data_source
+            config["chart_interval"] = new_chart_interval
+            data_fetcher.stop()
+            data_fetcher.data_updated.disconnect(stealth_widget.update_stocks)
+            data_fetcher.alert_triggered.disconnect(stealth_widget.on_alert)
+
+            data_fetcher = create_data_fetcher(new_data_source)
+            data_fetcher.data_updated.connect(stealth_widget.update_stocks)
+            data_fetcher.alert_triggered.connect(stealth_widget.on_alert)
+            fetcher_changed = True
+            if new_data_source != old_data_source:
+                check_and_launch_ms2(new_data_source, config)
+                
+        # 表示設定反映
+        for key in ["show_quantity", "show_acquisition", "show_target", "show_losscut"]:
+            if key in new_config:
+                config[key] = new_config[key]
+        stealth_widget.apply_display_settings(config)
+
         # stocks 反映
         if "stocks" in new_config:
             config["stocks"] = new_config["stocks"]
-            data_fetcher.update_stocks_config(config["stocks"])
+
+        if "stocks" in new_config or fetcher_changed:
+            data_fetcher.update_stocks_config(config.get("stocks", []))
+            
+            if fetcher_changed:
+                data_fetcher.start()
             
             # 初期銘柄表示の再作成（DDE更新前でも直前の構成を即座にウィジェットへ適用する）
-            from modules.data_fetcher import StockData
-            updated_stocks = []
-            for s in config["stocks"]:
-                updated_stocks.append(
-                    StockData(
-                        code=s["code"],
-                        name=s.get("name", s["code"]),
-                        current_price=s["acquisition_price"],
-                        acquisition_price=s["acquisition_price"],
-                        quantity=s.get("quantity", 100),
-                        pnl=0.0,
-                        pnl_percent=0.0,
-                        price_history=[],
-                        target_price=s.get("target_price"),
-                        losscut_price=s.get("losscut_price"),
-                    )
-                )
+            updated_stocks = _create_initial_stocks(config.get("stocks", []))
             stealth_widget.update_stocks(updated_stocks)
 
         # ウィンドウ位置を保存
@@ -338,6 +409,25 @@ def main() -> None:
     # ホットキー → 表示トグル
     hotkey_manager.toggled.connect(toggle_widget)
 
+    # チャート期間ローテーション
+    def _on_chart_cycle_requested() -> None:
+        """右クリック時にチャート期間をローテーションする。"""
+        intervals = ["1m", "60m", "1d", "1wk"]
+        current = config.get("chart_interval", "1m")
+        try:
+            next_idx = (intervals.index(current) + 1) % len(intervals)
+        except ValueError:
+            next_idx = 0
+        new_interval = intervals[next_idx]
+        
+        # 設定を更新し、UIとフェッチャーに反映
+        new_config = dict(config)
+        new_config["chart_interval"] = new_interval
+        apply_config(new_config)
+        config_manager.save(config)
+
+    stealth_widget.chart_cycle_requested.connect(_on_chart_cycle_requested)
+
     # 設定変更 → 反映
     settings_dialog.config_changed.connect(apply_config)
 
@@ -362,28 +452,11 @@ def main() -> None:
     # 10-13. 起動シーケンス
     # -------------------------------------------------------
     # 起動時に config から初期銘柄枠を仮表示（DDE取得前でも中身を表示して最小化を防ぐ）
-    from modules.data_fetcher import StockData
-    initial_stocks = []
-    for s in config.get("stocks", []):
-        initial_stocks.append(
-            StockData(
-                code=s["code"],
-                name=s.get("name", s["code"]),
-                current_price=s["acquisition_price"],  # 初期表示は取得価格
-                acquisition_price=s["acquisition_price"],
-                quantity=s.get("quantity", 100),
-                pnl=0.0,
-                pnl_percent=0.0,
-                price_history=[],
-                target_price=s.get("target_price"),
-                losscut_price=s.get("losscut_price"),
-            )
-        )
+    initial_stocks = _create_initial_stocks(config.get("stocks", []))
     stealth_widget.update_stocks(initial_stocks)
 
     # 起動時は一時的にくっきり表示（非ステルス）にして存在をアピールし、2秒後に自動でステルスに戻す
     stealth_widget._fade_to_visible()
-    from PySide6.QtCore import QTimer
     QTimer.singleShot(2000, stealth_widget._fade_to_stealth)
 
     data_fetcher.start()
